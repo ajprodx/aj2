@@ -1,0 +1,145 @@
+=== ESP32 firmware: remove ChronosESP32, use own BLE service ===
+(NimBLE-Arduino 1.4.x. For 2.x: onWrite(NimBLECharacteristic*, NimBLEConnInfo&), onConnect/onDisconnect get extra args.)
+
+A) DELETE
+ - #include <ChronosESP32.h>
+ - ChronosESP32 watch("AJPRODX");
+ - functions connectionCallback() and notificationCallback()
+ - body of updateWeather() (leave empty function)
+ - in setup(): watch.setConnectionCallback(...); watch.setNotificationCallback(...); watch.begin();
+ - in loop(): watch.loop();
+ - in updateBattery(): change  { batPct = -1; return; }  to  { return; }   (otherwise it erases the phone's battery value)
+
+B) FIND & REPLACE (4 places)   watch.getTime(   ->   timeStr(
+
+C) ADD in setup() where watch.begin() was:   bleBegin();
+   ADD at the top of loop():                 servePending();
+
+D) PASTE this block right after the line  void saveQ() { ... }
+
+// ================= OWN BLE LINK (replaces Chronos) =================
+#define SVC_UUID "7a1c0001-5b6d-4e21-9a10-0c0ffee0a1b2"
+#define CH_DATA  "7a1c0002-5b6d-4e21-9a10-0c0ffee0a1b2"
+#define RX_MAX   24000                      // app keeps JPEGs <= 22000 bytes
+
+String timeStr(const char *fmt) {
+  time_t now = time(nullptr); struct tm t; localtime_r(&now, &t);
+  char b[24]; strftime(b, sizeof(b), fmt, &t); return String(b);
+}
+
+static uint8_t *rb[2] = { nullptr, nullptr };
+static int wi = 0;
+static uint8_t curType = 0;
+static uint32_t curLen = 0, rpos = 0;
+static bool curBad = false;
+volatile bool pend = false;
+volatile int pendIdx = 0; volatile uint8_t pendType = 0; volatile uint32_t pendLen = 0;
+
+void handleSmall(uint8_t t, const String &s) {
+  if (t == 10) {                                        // time: "epoch,tzMinutes" (local time stored as UTC)
+    long e = 0; int tz = 0;
+    if (sscanf(s.c_str(), "%ld,%d", &e, &tz) >= 1) {
+      struct timeval tv = { (time_t)(e + (long)tz * 60), 0 };
+      settimeofday(&tv, nullptr);
+    }
+  } else if (t == 11) {                                 // notification: "app\ttitle\tmessage"
+    int a = s.indexOf('\t'), b = s.indexOf('\t', a + 1);
+    if (a >= 0 && b > a) {
+      notifApp = sanitizeUtf8(s.substring(0, a));
+      notifTitle = sanitizeUtf8(s.substring(a + 1, b));
+      notifMessage = sanitizeUtf8(s.substring(b + 1));
+      notificationChanged = true;
+    }
+  } else if (t == 12) {                                 // weather: "temp,high,low,icon,city"
+    int tt, hh, ll, ic; char city[40] = "";
+    if (sscanf(s.c_str(), "%d,%d,%d,%d,%39[^\n]", &tt, &hh, &ll, &ic, city) >= 4) {
+      wTemp = tt; wHigh = hh; wLow = ll; wIcon = ic;
+      wCity = asciiOf(String(city)); haveWeather = true;
+    }
+  } else if (t == 13) {                                 // phone battery: "pct,charging"
+    int p = -1, c = 0;
+    if (sscanf(s.c_str(), "%d,%d", &p, &c) >= 1) { batPct = p; batChg = c; }
+  }
+}
+
+class SrvCb : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *) { connected = true; }
+  void onDisconnect(NimBLEServer *) { connected = false; if (btOn) NimBLEDevice::getAdvertising()->start(); }
+};
+
+class RxCb : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *c) {
+    auto v = c->getValue();
+    const uint8_t *d = (const uint8_t *)v.data(); size_t n = v.size();
+    if (!n || !rb[0]) return;
+    if (d[0] == 1 && n >= 5) {                          // begin
+      curType = d[1]; curLen = d[2] | (d[3] << 8) | ((uint32_t)d[4] << 16);
+      rpos = 0; curBad = curLen > RX_MAX;
+    } else if (d[0] == 2) {                             // data
+      if (!curBad && rpos + n - 1 <= RX_MAX) { memcpy(rb[wi] + rpos, d + 1, n - 1); rpos += n - 1; }
+      else curBad = true;
+    } else if (d[0] == 3) {                             // end
+      if (!curBad && rpos == curLen) {
+        if (curType >= 10) {
+          String s; s.reserve(rpos);
+          for (uint32_t i = 0; i < rpos; i++) s += (char)rb[wi][i];
+          handleSmall(curType, s);
+        } else {                                        // 1 text bitmap, 2 photo, 3 video frame -> main loop
+          pendIdx = wi; pendType = curType; pendLen = rpos; pend = true;
+          wi ^= 1;
+        }
+      }
+      rpos = 0;
+    }
+  }
+};
+
+void showJpegBuf(uint8_t *b, size_t n, bool clearFirst) {
+  uint16_t w = 0, h = 0;
+  if (TJpgDec.getJpgSize(&w, &h, b, n) != JDR_OK || w == 0) return;
+  uint8_t scale = 1;
+  while (scale < 8 && (w / scale > SCR_W || h / scale > SCR_H)) scale *= 2;
+  int x = (SCR_W - w / scale) / 2; if (x < 0) x = 0;
+  int y = (SCR_H - h / scale) / 2; if (y < 0) y = 0;
+  showingPhoto = true; showingNotification = false; showingCustomText = false;
+  screenTime = millis(); wakeScreen();
+  if (clearFirst) gfx->fillScreen(BLACK);
+  TJpgDec.setJpgScale(scale); TJpgDec.setCallback(jpegOutput);
+  TJpgDec.drawJpg(x, y, b, n);
+  gfx->flush();
+}
+
+void servePending() {                                   // call at the top of loop()
+  if (!pend) return;
+  pend = false;
+  uint8_t *b = rb[pendIdx]; size_t n = pendLen; uint8_t t = pendType;
+  if (t == 1) {
+    if (n < 4) return;
+    uint16_t w = b[0] | (b[1] << 8), h = b[2] | (b[3] << 8);
+    size_t need = 4 + (size_t)((w + 7) / 8) * h;
+    if (w > 0 && w <= TXT_W && h > 0 && h <= TXT_H && need <= n) {
+      memcpy(textBmp, b + 4, need - 4); textW = w; textH = h;
+      showingCustomText = true; showingNotification = false; showingPhoto = false;
+      screenTime = millis(); wakeScreen();
+    }
+  } else if (t == 2 || t == 3) {
+    showJpegBuf(b, n, t == 2);
+  }
+}
+
+void bleBegin() {
+  size_t sz = RX_MAX;
+  for (int i = 0; i < 2; i++) rb[i] = (uint8_t *)(psramFound() ? ps_malloc(sz) : malloc(sz));
+  NimBLEDevice::init("AJPRODX");
+  NimBLEDevice::setMTU(247);
+  NimBLEServer *s = NimBLEDevice::createServer();
+  s->setCallbacks(new SrvCb());
+  NimBLEService *svc = s->createService(SVC_UUID);
+  NimBLECharacteristic *ch = svc->createCharacteristic(CH_DATA, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  ch->setCallbacks(new RxCb());
+  svc->start();
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  adv->addServiceUUID(SVC_UUID);
+  adv->setScanResponse(true);
+  adv->start();
+}
